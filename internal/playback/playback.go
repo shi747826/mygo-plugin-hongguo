@@ -22,6 +22,7 @@ import (
 
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
+	"github.com/shi747826/mygo-plugin-hongguo/internal/bvc2"
 	"github.com/shi747826/mygo-plugin-hongguo/internal/cenc"
 )
 
@@ -140,9 +141,13 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 		return nil, errors.New("media URL must use HTTP or HTTPS without credentials")
 	}
 	s := &Session{Definition: stream.Definition, Codec: stream.Codec, manager: m}
+	vvc := isBVC2(stream.Codec)
+	if vvc && m.directOnly {
+		return nil, ErrUnsupported
+	}
 	// A direct CDN URL skips FFmpeg, but Windows cannot decode HEVC in WebView2,
 	// so those streams must still go through the transcoding path below.
-	if !pb.Protected && !stream.Protected && pb.AudioURL == "" && !(runtime.GOOS == "windows" && isHEVC(stream.Codec)) {
+	if !pb.Protected && !stream.Protected && pb.AudioURL == "" && !vvc && !(runtime.GOOS == "windows" && isHEVC(stream.Codec)) {
 		s.URL = stream.URL
 		return m.register(ctx, s)
 	}
@@ -229,7 +234,39 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 		}
 		args = append(args, "-i", raw)
 	}
-	input(stream.URL)
+	if vvc {
+		// The private bv2C configuration must be rebuilt before FFmpeg can
+		// recognise the standard VVC bitstream. Browsers need H.264 output.
+		data, err := download(ctx, stream.URL, min(m.maxBytes, 256<<20))
+		if err != nil {
+			return nil, err
+		}
+		if key != "" {
+			keyBytes, err := hex.DecodeString(key)
+			if err != nil {
+				return nil, errors.New("unable to derive playback content key")
+			}
+			data, err = cenc.Decrypt(data, keyBytes)
+			if err != nil {
+				return nil, errors.New("unable to decrypt this stream")
+			}
+		}
+		data, err = bvc2.Normalize(data)
+		if err != nil {
+			return nil, errors.New("unable to normalize ByteVC2 media")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		inputFile := filepath.Join(dir, "input-vvc.mp4")
+		if err := os.WriteFile(inputFile, data, 0o600); err != nil {
+			return nil, errors.New("unable to store the VVC stream")
+		}
+		defer os.Remove(inputFile)
+		args = append(args, "-i", inputFile)
+	} else {
+		input(stream.URL)
+	}
 	if pb.AudioURL != "" {
 		input(pb.AudioURL)
 		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
@@ -239,9 +276,9 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 	hevc := isHEVC(stream.Codec)
 	// AVFoundation expects the hvc1 sample entry for HEVC in MP4. The service
 	// uses bytevc1 for HEVC; preserve Codec metadata for native capability errors.
-	if hevc && runtime.GOOS == "windows" {
-		// WebView2 decodes HEVC only with a separately installed system codec.
-		// Transcoding keeps automatic playback working on a stock Windows.
+	if vvc || (hevc && runtime.GOOS == "windows") {
+		// Neither WebView engine decodes VVC, and WebView2 needs a separately
+		// installed HEVC codec. H.264 keeps automatic playback working.
 		args = append(args, "-c:a", "copy", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-tag:v", "avc1")
 	} else {
 		args = append(args, "-c", "copy")
@@ -299,6 +336,16 @@ waitLoop:
 	}
 	success = true
 	return registered, nil
+}
+
+// isBVC2 reports whether a stream uses ByteVC2 (the service calls it bytevc2).
+// FFmpeg cannot read its private sample entry until bvc2.Normalize rewrites it.
+func isBVC2(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "bytevc2", "bvc2", "h266", "vvc":
+		return true
+	}
+	return false
 }
 
 // isHEVC reports whether a stream uses the HEVC family (the service calls it bytevc1).

@@ -312,6 +312,18 @@ func neutralize(data []byte) {
 				// Entries keep their codec header before their child boxes.
 				for _, e := range parse(data, b.start, b.end) {
 					if to, ok := relabel[e.typ]; ok {
+						// frma records the original sample entry. In particular,
+						// ByteVC2 must not be mislabeled as HEVC after decryption.
+						for _, child := range parse(data, e.body, e.end) {
+							if child.typ != "sinf" {
+								continue
+							}
+							for _, info := range children(data, child) {
+								if info.typ == "frma" && info.end-info.body == 4 {
+									to = string(data[info.body:info.end])
+								}
+							}
+						}
 						copy(data[e.start+4:e.start+8], to)
 					}
 					walk(e.body, e.end)

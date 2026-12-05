@@ -6,4 +6,6 @@
 - 弹幕签名实现是 openhongguo v0.2.0 internal/protocol/sign 的 Apache-2.0 快照，经 MyGo Player internal/danmaku/sign 携入本仓库。原始版权与来源见 internal/danmaku/sign/NOTICE.md，许可同时保留于该目录与 licenses/danmaku-sign-Apache-2.0.txt。
 - FFmpeg 作为可选外部命令调用，本仓库与 ZIP 不捆绑 FFmpeg。配置 MYGO_PLAYER_FFMPEG 或 PATH；直接媒体播放不要求安装，需准备的流要求安装。
 
+- ByteVC2 容器改写参考 hongguo-web 的 `normalizeByteVc2`，copyright 2026 sunnysky123，MIT。固定来源 `sunnysky123/hongguo-web` 提交 `4664a3912839f93e206845a1167361fbd60d3e69` 的 `server/src/core/mp4.js`；许可见 licenses/bvc2-MIT.txt。
+
 媒体、封面与平台内容不随源码或安装包分发。完整对应源码位于同一私有仓库的版本标签，获得二进制的授权用户应同时获得该源码访问权。
