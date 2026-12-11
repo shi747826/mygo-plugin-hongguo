@@ -1,7 +1,8 @@
 {
   "id": "hongguo",
   "name": "红果",
-  "version": "0.3.7",
+  "version": "0.3.9",
+  "repository": "https://github.com/shi747826/mygo-plugin-hongguo",
   "defaultEnabled": true,
   "runtime": {
     "type": "exec",
