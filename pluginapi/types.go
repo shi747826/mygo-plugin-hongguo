@@ -68,6 +68,7 @@ type Params struct {
 	Quality   string
 	SeriesID  string
 	SessionID string
+	Prefetch  bool `json:"prefetch,omitempty"`
 }
 type DetailResult struct {
 	Series   Series

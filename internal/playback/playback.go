@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/beilunyang/openhongguo/sdk"
@@ -74,6 +75,25 @@ type Session struct {
 	closed     bool
 	file       string
 	dir        string
+	lastAccess atomic.Int64
+}
+
+// LastAccess reports the most recent time this session was created or served.
+func (s *Session) LastAccess() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	ns := s.lastAccess.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (s *Session) touch() {
+	if s != nil {
+		s.lastAccess.Store(time.Now().UnixNano())
+	}
 }
 
 // New starts an HTTP server on an ephemeral IPv4 loopback port. ffmpeg is
@@ -104,7 +124,30 @@ func New(ffmpegPath string) (*Manager, error) {
 	m := &Manager{ctx: ctx, cancel: cancel, closeDone: make(chan struct{}), slots: make(chan struct{}, maxConcurrent), sessions: make(map[string]*Session), origin: "http://" + ln.Addr().String(), ffmpeg: ffmpegPath, directOnly: directOnly, maxBytes: maxFileBytes, timeout: prepareTimeout}
 	m.server = &http.Server{Handler: withAppCORS(http.HandlerFunc(m.serve)), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() { _ = m.server.Serve(ln) }()
+	go cleanOrphanTempDirs()
 	return m, nil
+}
+
+func cleanOrphanTempDirs() {
+	entries, err := os.ReadDir(os.TempDir())
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-2 * time.Hour)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "hongguo-playback-") && !strings.HasPrefix(name, "hongguo-mobile-") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(os.TempDir(), name))
+	}
 }
 
 func validURL(raw string) bool {
@@ -115,6 +158,12 @@ func validURL(raw string) bool {
 // Prepare selects quality and either returns a validated original URL or prepares
 // a complete seekable MP4. Errors deliberately omit media addresses and secrets.
 func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality string) (*Session, error) {
+	return m.PrepareWithOptions(ctx, pb, quality, false)
+}
+
+// PrepareWithOptions behaves like Prepare, and when prefetch is true caps
+// software transcoding threads so background preloading does not starve playback.
+func (m *Manager) PrepareWithOptions(ctx context.Context, pb *model.Playback, quality string, prefetch bool) (*Session, error) {
 	if ctx == nil {
 		return nil, errors.New("playback context is missing")
 	}
@@ -141,6 +190,7 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 		return nil, errors.New("media URL must use HTTP or HTTPS without credentials")
 	}
 	s := &Session{Definition: stream.Definition, Codec: stream.Codec, manager: m}
+	s.touch()
 	vvc := isBVC2(stream.Codec)
 	if vvc && m.directOnly {
 		return nil, ErrUnsupported
@@ -280,6 +330,9 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 		// Neither WebView engine decodes VVC, and WebView2 needs a separately
 		// installed HEVC codec. H.264 keeps automatic playback working.
 		args = append(args, "-c:a", "copy", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-tag:v", "avc1")
+		if prefetch {
+			args = append(args, "-threads", "2")
+		}
 	} else {
 		args = append(args, "-c", "copy")
 		if hevc {
@@ -301,7 +354,7 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	ticker := time.NewTicker(25 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	tooLarge := false
 	var runErr error
@@ -441,6 +494,7 @@ func (m *Manager) serve(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.touch()
 	s.mu.Lock()
 	if s.closed || s.file == "" {
 		s.mu.Unlock()
@@ -528,6 +582,17 @@ func contentKey(pb *model.Playback) ([]byte, error) {
 	return key, nil
 }
 
+var downloadClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: networkTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   networkTimeout,
+		ResponseHeaderTimeout: networkTimeout,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConnsPerHost:   8,
+	},
+}
+
 // download reads a whole stream into memory, bounded by limit, so it can be
 // decrypted in place before it is stored and served.
 func download(ctx context.Context, raw string, limit int64) ([]byte, error) {
@@ -538,7 +603,7 @@ func download(ctx context.Context, raw string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, ErrUnsupported
 	}
-	resp, err := (&http.Client{Timeout: networkTimeout}).Do(req)
+	resp, err := downloadClient.Do(req)
 	if err != nil {
 		return nil, errors.New("unable to download the stream")
 	}

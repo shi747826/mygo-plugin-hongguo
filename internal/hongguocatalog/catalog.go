@@ -55,12 +55,20 @@ type service interface {
 	ResetDevice(context.Context) error
 }
 
+type calendarCache struct {
+	days    int
+	at      time.Time
+	entries map[string]UpcomingEntry
+}
+
 // Client 可被多个 goroutine 使用；同一数据目录应由一个 Client 管理。
 type Client struct {
-	api     service
-	mu      sync.Mutex
-	path    string
-	library Library
+	api      service
+	mu       sync.Mutex
+	path     string
+	library  Library
+	calMu    sync.Mutex
+	calCache calendarCache
 }
 
 // New 打开本地数据；损坏文件返回错误且不会覆盖。创建时不发送网络请求。
@@ -361,25 +369,59 @@ func (c *Client) Calendar(ctx context.Context, days int) (map[string]UpcomingEnt
 	if days > 15 {
 		days = 15
 	}
+	c.calMu.Lock()
+	if c.calCache.days == days && time.Since(c.calCache.at) < 10*time.Minute && len(c.calCache.entries) > 0 {
+		out := make(map[string]UpcomingEntry, len(c.calCache.entries))
+		for k, v := range c.calCache.entries {
+			out[k] = v
+		}
+		c.calMu.Unlock()
+		return out, nil
+	}
+	c.calMu.Unlock()
+
+	today := time.Now()
+	type dayResult struct {
+		page *model.NewReleasePage
+		err  error
+	}
+	results := make([]dayResult, days)
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i := 0; i < days; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx].err = ctx.Err()
+				return
+			}
+			date := today.AddDate(0, 0, idx).Format("20060102")
+			page, err := c.api.NewReleases(ctx, sdk.NewReleaseQuery{Date: date})
+			results[idx] = dayResult{page: page, err: err}
+		}(i)
+	}
+	wg.Wait()
+
 	out := make(map[string]UpcomingEntry, days*8)
 	var firstErr error
-	today := time.Now()
-	for i := 0; i < days; i++ {
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		date := today.AddDate(0, 0, i).Format("20060102")
-		page, err := c.api.NewReleases(ctx, sdk.NewReleaseQuery{Date: date})
-		if err != nil {
+	for _, res := range results {
+		if res.err != nil {
 			if firstErr == nil {
-				firstErr = remoteError("读取上新日历", err)
+				firstErr = remoteError("读取上新日历", res.err)
 			}
 			continue
 		}
-		if page == nil {
+		if res.page == nil {
 			continue
 		}
-		for _, item := range page.Items {
+		for _, item := range res.page.Items {
 			if item.SeriesID == "" {
 				continue
 			}
@@ -391,8 +433,20 @@ func (c *Client) Calendar(ctx context.Context, days int) (map[string]UpcomingEnt
 			out[item.SeriesID] = entry
 		}
 	}
+	if err := ctx.Err(); err != nil && len(out) == 0 {
+		return out, err
+	}
 	if len(out) == 0 && firstErr != nil {
 		return nil, firstErr
+	}
+	if len(out) > 0 {
+		c.calMu.Lock()
+		cached := make(map[string]UpcomingEntry, len(out))
+		for k, v := range out {
+			cached[k] = v
+		}
+		c.calCache = calendarCache{days: days, at: time.Now(), entries: cached}
+		c.calMu.Unlock()
 	}
 	return out, nil
 }
