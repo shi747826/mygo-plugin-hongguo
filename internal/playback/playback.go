@@ -329,9 +329,10 @@ func (m *Manager) PrepareWithOptions(ctx context.Context, pb *model.Playback, qu
 	if vvc || (hevc && runtime.GOOS == "windows") {
 		// Neither WebView engine decodes VVC, and WebView2 needs a separately
 		// installed HEVC codec. H.264 keeps automatic playback working.
-		args = append(args, "-c:a", "copy", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-tag:v", "avc1")
+		args = append(args, "-c:a", "copy", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-tag:v", "avc1")
 		if prefetch {
-			args = append(args, "-threads", "2")
+			threads := max(2, min(4, runtime.NumCPU()/2))
+			args = append(args, "-threads", fmt.Sprint(threads))
 		}
 	} else {
 		args = append(args, "-c", "copy")
