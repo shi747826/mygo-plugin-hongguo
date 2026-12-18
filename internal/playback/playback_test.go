@@ -1,13 +1,17 @@
 package playback
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,5 +371,280 @@ func TestConcurrencySlotCancellation(t *testing.T) {
 	}
 	for i := 0; i < maxConcurrent; i++ {
 		<-m.slots
+	}
+}
+
+func isolatedTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+	return dir
+}
+
+func assertNoPlaybackTempDirs(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "hongguo-playback-") {
+			t.Fatalf("leaked temp dir: %s", e.Name())
+		}
+	}
+}
+
+func TestDirectPrefetchDownloadsToDiskAndServesOffline(t *testing.T) {
+	tmp := isolatedTempDir(t)
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16)
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	m, err := New(DisableFFmpeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pb := &model.Playback{Streams: []model.Stream{{URL: upstream.URL + "/episode.mp4", Definition: "720p", Codec: "h264"}}}
+	s, err := m.PrepareWithOptions(context.Background(), pb, "720p", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", hits.Load())
+	}
+	if !strings.HasPrefix(s.URL, m.origin+"/media/") {
+		t.Fatalf("expected loopback URL, got %q", s.URL)
+	}
+	if !strings.HasPrefix(filepath.Base(s.dir), "hongguo-playback-") {
+		t.Fatalf("unexpected temp dir: %q", s.dir)
+	}
+	if filepath.Base(s.file) != "video.mp4" {
+		t.Fatalf("unexpected file name: %q", s.file)
+	}
+	dir := s.dir
+
+	// Close upstream server to verify playback is completely offline.
+	upstream.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "video/mp4" || !bytes.Equal(got, payload) {
+		t.Fatalf("offline GET failed: status=%d ct=%q len=%d", resp.StatusCode, resp.Header.Get("Content-Type"), len(got))
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, s.URL, nil)
+	req.Header.Set("Range", "bytes=10-25")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRange := fmt.Sprintf("bytes 10-25/%d", len(payload))
+	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Type") != "video/mp4" || resp.Header.Get("Content-Range") != wantRange || !bytes.Equal(part, payload[10:26]) {
+		t.Fatalf("offline Range failed: status=%d ct=%q cr=%q got=%q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Range"), part)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("session temp dir still exists: %v", err)
+	}
+	assertNoPlaybackTempDirs(t, tmp)
+
+	resp, err = client.Get(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("closed session still served: %d", resp.StatusCode)
+	}
+}
+
+func TestDirectForegroundSkipsDiskDownload(t *testing.T) {
+	tmp := isolatedTempDir(t)
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("should-not-be-fetched"))
+	}))
+	defer upstream.Close()
+
+	m, err := New(DisableFFmpeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	remoteURL := upstream.URL + "/direct.mp4"
+	pb := &model.Playback{Streams: []model.Stream{{URL: remoteURL, Definition: "720p", Codec: "h264"}}}
+	s, err := m.PrepareWithOptions(context.Background(), pb, "720p", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("foreground direct playback should not download stream, hits=%d", hits.Load())
+	}
+	if s.URL != remoteURL || s.dir != "" || s.file != "" {
+		t.Fatalf("unexpected foreground direct session: URL=%q dir=%q file=%q", s.URL, s.dir, s.file)
+	}
+	assertNoPlaybackTempDirs(t, tmp)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectPrefetchCancelAndCloseCleanup(t *testing.T) {
+	for _, closeManager := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cancel", true: "close"}[closeManager], func(t *testing.T) {
+			tmp := isolatedTempDir(t)
+			started := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("partial-mp4-data"))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				close(started)
+				<-r.Context().Done()
+			}))
+			defer upstream.Close()
+
+			m, err := New(DisableFFmpeg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pb := &model.Playback{Streams: []model.Stream{{URL: upstream.URL + "/slow.mp4", Definition: "720p", Codec: "h264"}}}
+			done := make(chan error, 1)
+			go func() {
+				_, prepErr := m.PrepareWithOptions(ctx, pb, "720p", true)
+				done <- prepErr
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("upstream did not receive request")
+			}
+
+			if closeManager {
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				cancel()
+			}
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected context.Canceled, got %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("PrepareWithOptions did not abort on cancel")
+			}
+			assertNoPlaybackTempDirs(t, tmp)
+		})
+	}
+}
+
+func TestDirectPrefetchExceedsMaxBytesCleansTempDir(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "content_length", true: "chunked"}[chunked], func(t *testing.T) {
+			tmp := isolatedTempDir(t)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				if chunked {
+					w.WriteHeader(http.StatusOK)
+					for i := 0; i < 4; i++ {
+						_, _ = w.Write(bytes.Repeat([]byte("a"), 512))
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+					}
+					return
+				}
+				_, _ = w.Write(bytes.Repeat([]byte("a"), 2048))
+			}))
+			defer upstream.Close()
+
+			m, err := New(DisableFFmpeg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			m.maxBytes = 1024
+
+			pb := &model.Playback{Streams: []model.Stream{{URL: upstream.URL + "/large.mp4?token=SECRET", Definition: "720p", Codec: "h264"}}}
+			s, err := m.PrepareWithOptions(context.Background(), pb, "720p", true)
+			if err == nil || s != nil {
+				t.Fatalf("expected size limit error, got s=%+v err=%v", s, err)
+			}
+			if strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), upstream.URL) {
+				t.Fatalf("error leaked sensitive info: %v", err)
+			}
+			assertNoPlaybackTempDirs(t, tmp)
+		})
+	}
+}
+
+func TestDirectPrefetchManagerCloseRemovesTempDir(t *testing.T) {
+	tmp := isolatedTempDir(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("offline-video-bytes"))
+	}))
+	defer upstream.Close()
+
+	m, err := New(DisableFFmpeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb := &model.Playback{Streams: []model.Stream{{URL: upstream.URL + "/ep.mp4", Definition: "720p", Codec: "h264"}}}
+	s, err := m.PrepareWithOptions(context.Background(), pb, "720p", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := s.dir
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("expected temp dir to exist: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("manager.Close did not remove temp dir: %v", err)
+	}
+	assertNoPlaybackTempDirs(t, tmp)
+	client := &http.Client{Timeout: time.Second}
+	if resp, err := client.Get(s.URL); err == nil {
+		resp.Body.Close()
+		t.Fatalf("closed manager still accepted request: %d", resp.StatusCode)
 	}
 }

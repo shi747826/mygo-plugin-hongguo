@@ -161,8 +161,9 @@ func (m *Manager) Prepare(ctx context.Context, pb *model.Playback, quality strin
 	return m.PrepareWithOptions(ctx, pb, quality, false)
 }
 
-// PrepareWithOptions behaves like Prepare, and when prefetch is true caps
-// software transcoding threads so background preloading does not starve playback.
+// PrepareWithOptions behaves like Prepare. When prefetch is true, direct streams
+// are downloaded to a local temporary file for offline playback and software
+// transcoding threads are capped so background preloading does not starve playback.
 func (m *Manager) PrepareWithOptions(ctx context.Context, pb *model.Playback, quality string, prefetch bool) (*Session, error) {
 	if ctx == nil {
 		return nil, errors.New("playback context is missing")
@@ -197,9 +198,14 @@ func (m *Manager) PrepareWithOptions(ctx context.Context, pb *model.Playback, qu
 	}
 	// A direct CDN URL skips FFmpeg, but Windows cannot decode HEVC in WebView2,
 	// so those streams must still go through the transcoding path below.
+	// Foreground playback returns the remote URL for instant start; background
+	// prefetch downloads the MP4 locally so playback continues offline.
 	if !pb.Protected && !stream.Protected && pb.AudioURL == "" && !vvc && !(runtime.GOOS == "windows" && isHEVC(stream.Codec)) {
-		s.URL = stream.URL
-		return m.register(ctx, s)
+		if !prefetch {
+			s.URL = stream.URL
+			return m.register(ctx, s)
+		}
+		return m.prepareDirectPrefetch(ctx, s, stream.URL)
 	}
 	if m.directOnly {
 		// Mobile hosts cannot run FFmpeg. A single CENC encrypted stream is
@@ -592,6 +598,80 @@ var downloadClient = &http.Client{
 		IdleConnTimeout:       60 * time.Second,
 		MaxIdleConnsPerHost:   8,
 	},
+}
+
+// downloadToFile streams raw to dst, enforcing limit and ctx cancellation.
+// Errors deliberately omit media URLs and secrets.
+func downloadToFile(ctx context.Context, raw, dst string, limit int64) error {
+	if !validURL(raw) {
+		return ErrUnsupported
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return ErrUnsupported
+	}
+	resp, err := downloadClient.Do(req)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errors.New("unable to download the stream")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return errors.New("the media server rejected the request")
+	}
+	if resp.ContentLength > limit {
+		return errors.New("prepared media exceeds disk size limit")
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return errors.New("unable to store the downloaded stream")
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, limit+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errors.New("unable to download the stream")
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if n > limit {
+		return errors.New("prepared media exceeds disk size limit")
+	}
+	if closeErr != nil {
+		return errors.New("unable to store the downloaded stream")
+	}
+	if n == 0 {
+		return errors.New("downloaded stream produced no playable media")
+	}
+	return nil
+}
+
+func (m *Manager) prepareDirectPrefetch(ctx context.Context, s *Session, rawURL string) (*Session, error) {
+	dir, err := os.MkdirTemp("", "hongguo-playback-")
+	if err != nil {
+		return nil, errors.New("unable to create playback temporary directory")
+	}
+	s.dir, s.file = dir, filepath.Join(dir, "video.mp4")
+	success := false
+	defer func() {
+		if !success {
+			_ = s.Close()
+		}
+	}()
+	if err := downloadToFile(ctx, rawURL, s.file, m.maxBytes); err != nil {
+		return nil, err
+	}
+	registered, err := m.register(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	success = true
+	return registered, nil
 }
 
 // download reads a whole stream into memory, bounded by limit, so it can be

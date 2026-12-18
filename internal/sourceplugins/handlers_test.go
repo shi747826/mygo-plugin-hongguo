@@ -1,6 +1,7 @@
 package sourceplugins
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,13 @@ import (
 	catalog "github.com/shi747826/mygo-plugin-hongguo/internal/hongguocatalog"
 	"github.com/shi747826/mygo-plugin-hongguo/internal/playback"
 	"github.com/shi747826/mygo-plugin-hongguo/pluginapi"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeCatalog struct {
@@ -87,6 +93,68 @@ func TestHongguoResolveRecoveryAndRelease(t *testing.T) {
 	}
 	if err = h.release(media.SessionID); err != nil {
 		t.Fatal("release must be idempotent", err)
+	}
+}
+func TestHongguoResolvePrefetchAndRelease(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	f := &fakeCatalog{pb: &model.Playback{Streams: []model.Stream{{URL: upstream.URL + "/ep.mp4", Definition: "720p", Codec: "h264"}}}}
+	h := newTestHongguo(t, f)
+	v, err := h.Handle(context.Background(), "Resolve", json.RawMessage(`{"ID":"ep","Quality":"720p","prefetch":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := v.(pluginapi.Media)
+	if !strings.HasPrefix(media.URL, "http://127.0.0.1:") || media.SessionID == "" {
+		t.Fatalf("expected loopback prefetch media, got %+v", media)
+	}
+
+	// Verify offline playback after upstream closes.
+	upstream.Close()
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, _ := http.NewRequest(http.MethodGet, media.URL, nil)
+	req.Header.Set("Range", "bytes=5-14")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Type") != "video/mp4" || !bytes.Equal(got, payload[5:15]) {
+		t.Fatalf("offline range failed: status=%d ct=%q got=%q", resp.StatusCode, resp.Header.Get("Content-Type"), got)
+	}
+
+	if _, err = h.Handle(context.Background(), "Release", json.RawMessage(fmt.Sprintf(`{"SessionID":%q}`, media.SessionID))); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Get(media.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("released loopback URL still served: %d", resp.StatusCode)
+	}
+	entries, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "hongguo-playback-") {
+			t.Fatalf("released session left temp dir: %s", e.Name())
+		}
 	}
 }
 func TestHongguoRecoveryIsBounded(t *testing.T) {
