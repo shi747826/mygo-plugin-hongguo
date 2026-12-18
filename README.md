@@ -1,6 +1,6 @@
 # MyGo 红果插件
 
-独立可执行插件，版本 **0.3.11**，插件 ID `hongguo`，JSONL 协议 v2。不需要 MyGo 桌面 UI 源码即可构建、测试与发布。播放依赖锁定到自有 fork `shi747826/openhongguo`（合入上游 [PR #30](https://github.com/beilunyang/openhongguo/pull/30) 提交 `730b6c37b0e15712dd20968438e85aa768f703d0`，`v0.4.2-0.20261216201726-730b6c37b0e1`），清零 `x-medusa`/`x-gorgon` 中的非零设备风险位并保留播放请求的 `x-medusa`，修复批量详情与播放接口返回 HTTP 200 空响应的问题。完整来源与校验和记录在 go.mod、go.sum。
+独立可执行插件，版本 **0.3.12**，插件 ID `hongguo`，JSONL 协议 v2。不需要 MyGo 桌面 UI 源码即可构建、测试与发布。播放依赖锁定到自有 fork `shi747826/openhongguo`（合入上游 [PR #30](https://github.com/beilunyang/openhongguo/pull/30) 提交 `730b6c37b0e15712dd20968438e85aa768f703d0`，`v0.4.2-0.20261216201726-730b6c37b0e1`），清零 `x-medusa`/`x-gorgon` 中的非零设备风险位并保留播放请求的 `x-medusa`，修复批量详情与播放接口返回 HTTP 200 空响应的问题。完整来源与校验和记录在 go.mod、go.sum。
 
 ## GitHub 链接安装
 
